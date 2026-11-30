@@ -24,7 +24,7 @@ public enum ClayStartShape { Box, Sphere }
 ///
 /// Gestures (left hand, held about 0.35 s, with the hand away from the clay):
 ///  - Thumb + ring finger:  undo last stroke
-///  - Thumb + pinky:        switch tool between Carve and Add (red cursor dots = carve, green = add)
+///  - Left thumb + middle finger: switch tool between Carve and Add (red cursor dots = carve, green = add)
 /// Left controller: X = undo, left thumbstick click = switch tool.
 /// ClayCubeMover (placement mode, Y / left middle pinch) works unchanged with this script.
 ///
@@ -54,8 +54,12 @@ public class ClayCube : MonoBehaviour
     [Tooltip("Radius (meters) of the clay ball added around each fingertip in Add mode.")]
     public float addRadius = 0.012f;
     public float toolHoldTime = 0.35f;
+    [Tooltip("Thumb-to-middle distance (meters) to start the tool pinch.")]
+    public float toolPinchOn = 0.035f;
+    [Tooltip("Thumb-to-middle distance (meters) at which the tool pinch has released.")]
+    public float toolPinchOff = 0.050f;
     [Tooltip("Left-hand fingertip that pinches with the thumb to switch tool.")]
-    public OVRSkeleton.BoneId toolFingerTip = OVRSkeleton.BoneId.Hand_PinkyTip;
+    public OVRSkeleton.BoneId toolFingerTip = OVRSkeleton.BoneId.Hand_MiddleTip;
     [Tooltip("Small dots on the index fingertips: red = carve, green = add.")]
     public bool showToolIndicators = true;
 
@@ -451,7 +455,7 @@ public class ClayCube : MonoBehaviour
     void ProcessHand(OVRSkeleton skel, HandState hs)
     {
         hs.tracked = false;
-        if (skel == null || !skel.IsInitialized || !skel.IsDataValid || !skel.IsDataHighConfidence)
+        if (skel == null || !skel.IsInitialized || !skel.IsDataValid)
         {
             hs.prevValid = false;
             return;
@@ -701,8 +705,8 @@ public class ClayCube : MonoBehaviour
         bool undoReleased = !h0.tracked || near || h0.thumbUndo > undoPinchOff;
         if (UpdateHold(undoHold, undoActive, undoReleased, dt, undoHoldTime)) Undo();
 
-        bool toolActive = h0.tracked && !near && h0.thumbTool < undoPinchOn;
-        bool toolReleased = !h0.tracked || near || h0.thumbTool > undoPinchOff;
+        bool toolActive = h0.tracked && !near && h0.thumbTool < toolPinchOn;
+        bool toolReleased = !h0.tracked || near || h0.thumbTool > toolPinchOff;
         if (UpdateHold(toolHold, toolActive, toolReleased, dt, toolHoldTime)) ToggleTool();
     }
 

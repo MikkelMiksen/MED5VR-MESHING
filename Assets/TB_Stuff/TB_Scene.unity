@@ -1299,7 +1299,7 @@ MonoBehaviour:
   tool: 0
   addRadius: 0.012
   toolHoldTime: 0.35
-  toolFingerTip: 23
+  toolFingerTip: 33
   showToolIndicators: 1
   fingerRadius: 0.009
   palmRadius: 0.015

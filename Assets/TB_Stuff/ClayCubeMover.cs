@@ -16,7 +16,7 @@ using UnityEngine;
 /// Sculpt mode: cube is tinted clay colour, hands carve as normal, the cube can't be moved.
 ///
 /// Switch modes:
-///   - Left hand: pinch thumb + MIDDLE finger and hold ~0.5 s
+///   - Right hand: pinch thumb + MIDDLE finger and hold ~0.5 s
 ///   - Left controller: Y button
 ///   - Or call SetPlacementMode(bool) from your own UI
 ///
@@ -209,14 +209,14 @@ public class ClayCubeMover : MonoBehaviour
 
     void UpdateModeToggle(float dt)
     {
-        if (!L.valid)
+        if (!R.valid)
         {
             modeTimer = 0f;
             modeFired = false;
             return;
         }
 
-        if (L.modePinching)
+        if (R.modePinching)
         {
             modeTimer += dt;
             if (!modeFired && modeTimer >= modeHoldTime)
@@ -225,7 +225,7 @@ public class ClayCubeMover : MonoBehaviour
                 SetPlacementMode(!placementMode);
             }
         }
-        else if (L.modeReleased)
+        else if (R.modeReleased)
         {
             modeTimer = 0f;
             modeFired = false;
