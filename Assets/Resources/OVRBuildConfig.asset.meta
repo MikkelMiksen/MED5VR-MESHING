@@ -1,7 +1,8 @@
 fileFormatVersion: 2
-guid: 220535604583567459a74e65904fff04
-ComputeShaderImporter:
+guid: 4e3e65d92ae98b5419103e3f30470ac9
+NativeFormatImporter:
   externalObjects: {}
+  mainObjectFileID: 11400000
   userData: 
   assetBundleName: 
   assetBundleVariant: 
