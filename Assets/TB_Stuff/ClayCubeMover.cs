@@ -16,7 +16,7 @@ using UnityEngine;
 /// Sculpt mode: cube is tinted clay colour, hands carve as normal, the cube can't be moved.
 ///
 /// Switch modes:
-///   - Right hand: pinch thumb + MIDDLE finger and hold ~0.5 s
+///   - Left hand: pinch thumb + MIDDLE finger and hold ~0.5 s
 ///   - Left controller: Y button
 ///   - Or call SetPlacementMode(bool) from your own UI
 ///
@@ -44,6 +44,8 @@ public class ClayCubeMover : MonoBehaviour
     [Header("Mode")]
     public bool placementMode = true;
     public float modeHoldTime = 0.5f;
+    [Tooltip("Pinch thumb + middle finger (held) toggles placement mode. Off by default: use ClayMenu instead.")]
+    public bool enableModeGesture = false;
 
     [Header("Feedback")]
     public Color placementColor = new Color(0.5f, 0.8f, 1f);
@@ -126,7 +128,7 @@ public class ClayCubeMover : MonoBehaviour
         ReadHand(rightSkeleton, R);
         ReadHand(leftSkeleton, L);
 
-        UpdateModeToggle(Time.deltaTime);
+        if (enableModeGesture) UpdateModeToggle(Time.deltaTime);
         if (OVRInput.GetDown(OVRInput.Button.Four)) SetPlacementMode(!placementMode); // left controller Y
 
         if (!placementMode)
@@ -160,15 +162,18 @@ public class ClayCubeMover : MonoBehaviour
 
         Transform thumb = null, index = null, middle = null, wrist = null;
         var bones = skel.Bones;
+        bool xr = HandBoneIds.IsOpenXr(skel);
+        int idThumb = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_ThumbTip, xr);
+        int idIndex = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_IndexTip, xr);
+        int idMiddle = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_MiddleTip, xr);
+        int idWrist = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_WristRoot, xr);
         for (int i = 0; i < bones.Count; i++)
         {
-            switch (bones[i].Id)
-            {
-                case OVRSkeleton.BoneId.Hand_ThumbTip:  thumb = bones[i].Transform; break;
-                case OVRSkeleton.BoneId.Hand_IndexTip:  index = bones[i].Transform; break;
-                case OVRSkeleton.BoneId.Hand_MiddleTip: middle = bones[i].Transform; break;
-                case OVRSkeleton.BoneId.Hand_WristRoot: wrist = bones[i].Transform; break;
-            }
+            int id = (int)bones[i].Id;
+            if (id == idThumb) thumb = bones[i].Transform;
+            else if (id == idIndex) index = bones[i].Transform;
+            else if (id == idMiddle) middle = bones[i].Transform;
+            else if (id == idWrist) wrist = bones[i].Transform;
         }
         if (thumb == null || index == null || wrist == null) return;
 
@@ -209,14 +214,14 @@ public class ClayCubeMover : MonoBehaviour
 
     void UpdateModeToggle(float dt)
     {
-        if (!R.valid)
+        if (!L.valid)
         {
             modeTimer = 0f;
             modeFired = false;
             return;
         }
 
-        if (R.modePinching)
+        if (L.modePinching)
         {
             modeTimer += dt;
             if (!modeFired && modeTimer >= modeHoldTime)
@@ -225,7 +230,7 @@ public class ClayCubeMover : MonoBehaviour
                 SetPlacementMode(!placementMode);
             }
         }
-        else if (R.modeReleased)
+        else if (L.modeReleased)
         {
             modeTimer = 0f;
             modeFired = false;

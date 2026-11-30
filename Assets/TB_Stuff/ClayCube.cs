@@ -24,12 +24,13 @@ public enum ClayStartShape { Box, Sphere }
 ///
 /// Gestures (left hand, held about 0.35 s, with the hand away from the clay):
 ///  - Thumb + ring finger:  undo last stroke
-///  - Left thumb + middle finger: switch tool between Carve and Add (red cursor dots = carve, green = add)
+///  - Thumb + pinky:        switch tool between Carve and Add (red cursor dots = carve, green = add)
 /// Left controller: X = undo, left thumbstick click = switch tool.
 /// ClayCubeMover (placement mode, Y / left middle pinch) works unchanged with this script.
 ///
 /// Tint: ClayCubeMover tints this object's own renderer; this script copies that tint to the chunk meshes.
 /// </summary>
+[RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
 public class ClayCube : MonoBehaviour
 {
     [Header("Volume")]
@@ -52,14 +53,37 @@ public class ClayCube : MonoBehaviour
     [Header("Tool")]
     public ClayTool tool = ClayTool.Carve;
     [Tooltip("Radius (meters) of the clay ball added around each fingertip in Add mode.")]
-    public float addRadius = 0.012f;
+    public float addRadius = 0.010f;
+    [Tooltip("A fingertip only adds clay when it is within this distance (meters) of the existing surface, or inside the clay. Hovering further away does nothing.")]
+    public float addTouchDistance = 0.008f;
+    [Tooltip("Clay is only added to voxels within this distance (meters) of the existing surface, so it always grows from what is already there.")]
+    public float addReach = 0.006f;
+    [Tooltip("Pinch gestures for undo / switching tool. Off by default: use ClayMenu instead.")]
+    public bool enableGestures = false;
+
+    [Header("One object")]
+    [Tooltip("After carving, any piece that is no longer connected to the main body is removed.")]
+    public bool keepSingleObject = true;
+    [Tooltip("Minimum seconds between cleanup checks while carving.")]
+    public float cleanupInterval = 0.4f;
+
+    [Header("Flatten (flat hand)")]
+    [Tooltip("In Carve mode, a hand held flat with the fingers stretched out becomes a flat slab. Pressing it into the clay leaves a perfectly flat surface. The cursor dot on that hand turns blue.")]
+    public bool autoFlatten = true;
+    [Tooltip("How straight every finger must be to start flattening (1 = perfectly straight).")]
+    [Range(0.5f, 1f)] public float flatStraightEnter = 0.93f;
+    [Tooltip("Flattening stops when a finger bends below this (a bit lower than the start value, so it does not flicker).")]
+    [Range(0.5f, 1f)] public float flatStraightExit = 0.88f;
+    [Tooltip("Fingertips must be this close (meters) to the palm's plane to start flattening.")]
+    public float flatPlaneEnter = 0.025f;
+    public float flatPlaneExit = 0.04f;
+    [Tooltip("Half the thickness (meters) of the flat slab. The flat face sits this far from the hand's joint plane.")]
+    public float flatHalfThickness = 0.014f;
+    [Tooltip("Extra length (meters) of the slab past the fingertips and behind the wrist.")]
+    public float flatPadding = 0.01f;
     public float toolHoldTime = 0.35f;
-    [Tooltip("Thumb-to-middle distance (meters) to start the tool pinch.")]
-    public float toolPinchOn = 0.035f;
-    [Tooltip("Thumb-to-middle distance (meters) at which the tool pinch has released.")]
-    public float toolPinchOff = 0.050f;
     [Tooltip("Left-hand fingertip that pinches with the thumb to switch tool.")]
-    public OVRSkeleton.BoneId toolFingerTip = OVRSkeleton.BoneId.Hand_MiddleTip;
+    public OVRSkeleton.BoneId toolFingerTip = OVRSkeleton.BoneId.Hand_PinkyTip;
     [Tooltip("Small dots on the index fingertips: red = carve, green = add.")]
     public bool showToolIndicators = true;
 
@@ -125,6 +149,16 @@ public class ClayCube : MonoBehaviour
         public float r;
     }
 
+    // An oriented box (used for a flat hand). ax/ay/az are unit axes, half = half-size along each.
+    struct Slab
+    {
+        public float3 center;
+        public float3 ax;
+        public float3 ay;
+        public float3 az;
+        public float3 half;
+    }
+
     struct Vertex
     {
         public float3 pos;
@@ -141,6 +175,7 @@ public class ClayCube : MonoBehaviour
         public Vector3 indexTip;
         public float thumbUndo = 1f;
         public float thumbTool = 1f;
+        public bool flat;   // hand is held flat with the fingers stretched out
     }
 
     class HoldState
@@ -162,7 +197,14 @@ public class ClayCube : MonoBehaviour
     float3 origin;
     NativeArray<float> sdf, tmp;
     NativeArray<Capsule> capsules;
+    NativeArray<Slab> slabs;
+    int slabCount;
+    readonly int[] flatIds = new int[9];
     NativeArray<int> changed;
+    NativeArray<int> labels, stack, islandResult;
+    bool xrNumbering;   // does the hand skeleton use OpenXR joint numbers? (see HandBoneIds)
+    bool needsCleanup;
+    float nextCleanup;
     int capsuleCount;
 
     // ---- chunks
@@ -201,6 +243,7 @@ public class ClayCube : MonoBehaviour
     GameObject[] indicators;
     MaterialPropertyBlock indicatorBlock;
     ClayTool indicatorTool = (ClayTool)(-1);
+    readonly Color[] lastIndicatorColor = new Color[2];
 
     // ------------------------------------------------------------------ setup
 
@@ -218,6 +261,10 @@ public class ClayCube : MonoBehaviour
         tmp = new NativeArray<float>(n * n * n, Allocator.Persistent);
         capsules = new NativeArray<Capsule>(256, Allocator.Persistent);
         changed = new NativeArray<int>(1, Allocator.Persistent);
+        labels = new NativeArray<int>(n * n * n, Allocator.Persistent);
+        stack = new NativeArray<int>(n * n * n, Allocator.Persistent);
+        islandResult = new NativeArray<int>(1, Allocator.Persistent);
+        slabs = new NativeArray<Slab>(32, Allocator.Persistent);
 
         chunkVerts = new NativeList<Vertex>[chunkCount];
         chunkInds = new NativeList<int>[chunkCount];
@@ -259,16 +306,23 @@ public class ClayCube : MonoBehaviour
     {
         float dt = Time.deltaTime;
         capsuleCount = 0;
+        slabCount = 0;
 
         ProcessHand(rightSkeleton, handR);
         ProcessHand(leftSkeleton, handL);
-        if (!sculptingEnabled) capsuleCount = 0; // placement mode: hands don't touch the clay
+        if (!sculptingEnabled) { capsuleCount = 0; slabCount = 0; } // placement mode: hands don't touch the clay
 
-        UpdateGestures(dt);
+        if (enableGestures) UpdateGestures(dt);
         if (OVRInput.GetDown(OVRInput.Button.Three)) Undo();                       // left controller X
         if (OVRInput.GetDown(OVRInput.Button.PrimaryThumbstick)) ToggleTool();     // left stick click
 
-        if (capsuleCount > 0)
+        if (keepSingleObject && needsCleanup && tool == ClayTool.Carve && Time.time >= nextCleanup)
+        {
+            nextCleanup = Time.time + cleanupInterval;
+            RemoveFloatingPieces();
+        }
+
+        if (capsuleCount + slabCount > 0)
         {
             idleTime = 0f;
             if (!inStroke) BeginStroke();
@@ -283,6 +337,9 @@ public class ClayCube : MonoBehaviour
                 origin = origin,
                 trunc = trunc,
                 add = tool == ClayTool.Add ? 1 : 0,
+                addReach = addReach / Mathf.Max(0.0001f, transform.lossyScale.x),
+                slabs = slabs,
+                slabCount = slabCount,
                 changed = changed
             };
             handle = ScheduleMeshing(brush.Schedule());
@@ -313,6 +370,7 @@ public class ClayCube : MonoBehaviour
         if (changed[0] != 0)
         {
             strokeChanged = true;
+            needsCleanup = true;
             changed[0] = 0;
         }
         for (int i = 0; i < pendingChunks.Count; i++) UploadChunk(pendingChunks[i]);
@@ -455,7 +513,7 @@ public class ClayCube : MonoBehaviour
     void ProcessHand(OVRSkeleton skel, HandState hs)
     {
         hs.tracked = false;
-        if (skel == null || !skel.IsInitialized || !skel.IsDataValid)
+        if (skel == null || !skel.IsInitialized || !skel.IsDataValid || !skel.IsDataHighConfidence)
         {
             hs.prevValid = false;
             return;
@@ -474,11 +532,13 @@ public class ClayCube : MonoBehaviour
         }
 
         hs.tracked = true;
-        int wr = (int)OVRSkeleton.BoneId.Hand_WristRoot;
-        int tt = (int)OVRSkeleton.BoneId.Hand_ThumbTip;
-        int it = (int)OVRSkeleton.BoneId.Hand_IndexTip;
-        int ut = (int)undoFingerTip;
-        int tl = (int)toolFingerTip;
+        xrNumbering = HandBoneIds.IsOpenXr(skel);
+        int wr = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_WristRoot, xrNumbering);
+        int tt = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_ThumbTip, xrNumbering);
+        int it = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_IndexTip, xrNumbering);
+        int ut = HandBoneIds.ToIndex(undoFingerTip, xrNumbering);
+        int tl = HandBoneIds.ToIndex(toolFingerTip, xrNumbering);
+        UpdateFlat(hs);
         if (boneHave[wr]) hs.wrist = bonePos[wr];
         hs.indexTip = boneHave[it] ? bonePos[it] : hs.wrist;
         hs.thumbUndo = (boneHave[tt] && boneHave[ut]) ? Vector3.Distance(bonePos[tt], bonePos[ut]) : 1f;
@@ -509,7 +569,7 @@ public class ClayCube : MonoBehaviour
                 Vector3 w = (hs.prevValid && hs.prevHave[i]) ? Vector3.Lerp(hs.prev[i], bonePos[i], t) : bonePos[i];
                 localPos[i] = transform.InverseTransformPoint(w);
             }
-            BuildHandCapsules(scale);
+            BuildHandShapes(scale, hs);
         }
 
         for (int i = 0; i < boneHave.Length; i++)
@@ -520,12 +580,148 @@ public class ClayCube : MonoBehaviour
         hs.prevValid = true;
     }
 
+    int Idx(OVRSkeleton.BoneId id) { return HandBoneIds.ToIndex(id, xrNumbering); }
+
+    void BuildHandShapes(float scale, HandState hs)
+    {
+        // A flat hand becomes one flat slab; anything else is the usual set of finger/palm capsules.
+        if (hs.flat && tool == ClayTool.Carve && AddSlab(scale)) return;
+        BuildHandCapsules(scale);
+    }
+
+    // Is this hand held flat with the four fingers stretched out? Uses the real (world) joint positions
+    // and a little hysteresis so it does not flicker on and off.
+    void UpdateFlat(HandState hs)
+    {
+        if (!autoFlatten || tool != ClayTool.Carve) { hs.flat = false; return; }
+
+        int wr = Idx(OVRSkeleton.BoneId.Hand_WristRoot);
+        int mi1 = Idx(OVRSkeleton.BoneId.Hand_Middle1);
+        int ix1 = Idx(OVRSkeleton.BoneId.Hand_Index1);
+        int pi1 = Idx(OVRSkeleton.BoneId.Hand_Pinky1);
+        if (!boneHave[wr] || !boneHave[mi1] || !boneHave[ix1] || !boneHave[pi1]) { hs.flat = false; return; }
+
+        Vector3 w = bonePos[wr];
+        Vector3 f = (bonePos[mi1] - w).normalized;
+        Vector3 nrm = Vector3.Cross(f, bonePos[ix1] - bonePos[pi1]).normalized;   // palm normal (sign does not matter)
+
+        float minStraight = 1f, maxHeight = 0f;
+        for (int c = 1; c < fingerChains.Length; c++)   // index, middle, ring, pinky (skip the thumb)
+        {
+            var chain = fingerChains[c];
+            int a = Idx(chain[0]), b = Idx(chain[1]), d = Idx(chain[2]), t = Idx(chain[3]);
+            if (!boneHave[a] || !boneHave[b] || !boneHave[d] || !boneHave[t]) { hs.flat = false; return; }
+
+            float len = Vector3.Distance(bonePos[a], bonePos[b]) + Vector3.Distance(bonePos[b], bonePos[d]) +
+                        Vector3.Distance(bonePos[d], bonePos[t]);
+            if (len < 1e-4f) { hs.flat = false; return; }
+
+            minStraight = Mathf.Min(minStraight, Vector3.Distance(bonePos[a], bonePos[t]) / len);
+            maxHeight = Mathf.Max(maxHeight, Mathf.Abs(Vector3.Dot(bonePos[t] - w, nrm)));
+        }
+
+        bool enter = minStraight >= flatStraightEnter && maxHeight <= flatPlaneEnter;
+        bool stay = minStraight >= flatStraightExit && maxHeight <= flatPlaneExit;
+        hs.flat = hs.flat ? stay : enter;
+    }
+
+    // Adds one box that covers the flat hand (wrist to fingertips, across the knuckles) to the shapes
+    // that carve this frame. Returns false if the hand is outside the clay volume.
+    bool AddSlab(float scale)
+    {
+        if (slabCount >= slabs.Length) return false;
+
+        int wr = Idx(OVRSkeleton.BoneId.Hand_WristRoot);
+        int ix1 = Idx(OVRSkeleton.BoneId.Hand_Index1);
+        int mi1 = Idx(OVRSkeleton.BoneId.Hand_Middle1);
+        int ri1 = Idx(OVRSkeleton.BoneId.Hand_Ring1);
+        int pi1 = Idx(OVRSkeleton.BoneId.Hand_Pinky1);
+        int ixT = Idx(OVRSkeleton.BoneId.Hand_IndexTip);
+        int miT = Idx(OVRSkeleton.BoneId.Hand_MiddleTip);
+        int riT = Idx(OVRSkeleton.BoneId.Hand_RingTip);
+        int piT = Idx(OVRSkeleton.BoneId.Hand_PinkyTip);
+
+        flatIds[0] = wr; flatIds[1] = ix1; flatIds[2] = mi1; flatIds[3] = ri1; flatIds[4] = pi1;
+        flatIds[5] = ixT; flatIds[6] = miT; flatIds[7] = riT; flatIds[8] = piT;
+        for (int k = 0; k < flatIds.Length; k++)
+            if (!boneHave[flatIds[k]]) return false;
+
+        float3 w = localPos[wr];
+        float3 f = math.normalize((float3)localPos[miT] - w);                       // along the fingers
+        float3 aRaw = (float3)localPos[ix1] - (float3)localPos[pi1];
+        float3 a = math.normalize(aRaw - f * math.dot(aRaw, f));                    // across the hand
+        float3 nrm = math.normalize(math.cross(f, a));                              // out of the palm / back of the hand
+
+        float fMin = float.MaxValue, fMax = float.MinValue;
+        float aMin = float.MaxValue, aMax = float.MinValue;
+        float hSum = 0f;
+        for (int k = 0; k < flatIds.Length; k++)
+        {
+            float3 d = (float3)localPos[flatIds[k]] - w;
+            float fd = math.dot(d, f), ad = math.dot(d, a);
+            fMin = math.min(fMin, fd); fMax = math.max(fMax, fd);
+            aMin = math.min(aMin, ad); aMax = math.max(aMax, ad);
+            hSum += math.dot(d, nrm);
+        }
+        float hMean = hSum / flatIds.Length;
+
+        float pad = flatPadding / scale;
+        float fr = fingerRadius / scale;
+        fMin -= pad; fMax += pad;
+        aMin -= fr;  aMax += fr;
+
+        float3 center = w + f * ((fMin + fMax) * 0.5f) + a * ((aMin + aMax) * 0.5f) + nrm * hMean;
+        float3 half = new float3((aMax - aMin) * 0.5f, flatHalfThickness / scale, (fMax - fMin) * 0.5f);
+
+        // Voxel box the slab can affect. Skip it if it is outside the volume.
+        float3 ext = math.abs(a) * half.x + math.abs(nrm) * half.y + math.abs(f) * half.z;
+        float3 lo = center - ext - trunc;
+        float3 hi = center + ext + trunc;
+        int3 v0 = math.max((int3)math.floor((lo - origin) / h), new int3(0));
+        int3 v1 = math.min((int3)math.ceil((hi - origin) / h), new int3(n - 1));
+        if (math.any(v0 > v1)) return false;
+
+        slabs[slabCount++] = new Slab { center = center, ax = a, ay = nrm, az = f, half = half };
+
+        strokeLo = math.min(strokeLo, v0);
+        strokeHi = math.max(strokeHi, v1);
+        MarkDirty(v0, v1);
+        return true;
+    }
+
+    // Trilinear sample of the clay field at a local-space point (negative = inside the clay).
+    // Outside the volume this returns the truncation value (far from the clay).
+    float SampleSdf(float3 local)
+    {
+        float3 g = (local - origin) / h;
+        int3 i0 = (int3)math.floor(g);
+        if (math.any(i0 < new int3(0)) || math.any(i0 >= new int3(n - 1))) return trunc;
+
+        float3 f = g - (float3)i0;
+        int b = i0.x + n * (i0.y + n * i0.z);
+        int nn = n * n;
+
+        float c00 = math.lerp(sdf[b],           sdf[b + 1],           f.x);
+        float c10 = math.lerp(sdf[b + n],       sdf[b + n + 1],       f.x);
+        float c01 = math.lerp(sdf[b + nn],      sdf[b + nn + 1],      f.x);
+        float c11 = math.lerp(sdf[b + nn + n],  sdf[b + nn + n + 1],  f.x);
+        return math.lerp(math.lerp(c00, c10, f.y), math.lerp(c01, c11, f.y), f.z);
+    }
+
     void BuildHandCapsules(float scale)
     {
         if (tool == ClayTool.Add)
         {
             for (int i = 0; i < tipBones.Length; i++)
+            {
+                int bi = HandBoneIds.ToIndex(tipBones[i], xrNumbering);
+                if (bi >= boneHave.Length || !boneHave[bi]) continue;
+
+                // Only add when the fingertip is touching the existing clay: on or just outside the
+                // surface, or inside it. A fingertip floating in the air does nothing.
+                if (SampleSdf(localPos[bi]) > addTouchDistance / scale) continue;
                 AddCapsule(tipBones[i], tipBones[i], addRadius, scale);
+            }
             return;
         }
 
@@ -545,7 +741,7 @@ public class ClayCube : MonoBehaviour
 
     void AddCapsule(OVRSkeleton.BoneId a, OVRSkeleton.BoneId b, float radiusWorld, float scale)
     {
-        int ia = (int)a, ib = (int)b;
+        int ia = HandBoneIds.ToIndex(a, xrNumbering), ib = HandBoneIds.ToIndex(b, xrNumbering);
         if (ia >= boneHave.Length || ib >= boneHave.Length) return;
         if (!boneHave[ia] || !boneHave[ib]) return;
         if (capsuleCount >= capsules.Length) return;
@@ -592,6 +788,7 @@ public class ClayCube : MonoBehaviour
                 undoStack[0].Dispose();
                 undoStack.RemoveAt(0);
             }
+            if (keepSingleObject) RemoveFloatingPieces();
             SmoothRegion();
         }
         else if (strokeSnapshot.IsCreated)
@@ -663,6 +860,41 @@ public class ClayCube : MonoBehaviour
         ResetClay();
     }
 
+    /// <summary>
+    /// Keeps only the largest connected piece of clay. Anything that was cut off from it is deleted,
+    /// so the sculpture is always one object.
+    /// </summary>
+    void RemoveFloatingPieces()
+    {
+        FinishPending();
+        needsCleanup = false;
+        islandResult[0] = 0;
+
+        new IslandJob
+        {
+            sdf = sdf,
+            labels = labels,
+            stack = stack,
+            result = islandResult,
+            n = n,
+            trunc = trunc
+        }.Schedule().Complete();
+
+        if (islandResult[0] > 0)
+        {
+            strokeChanged = true;
+            MarkAllDirty();
+            RebuildDirty();
+        }
+    }
+
+    public void SetTool(ClayTool t)
+    {
+        if (tool == t) return;
+        tool = t;
+        Debug.Log("ClayCube: tool = " + tool);
+    }
+
     void ClearUndo()
     {
         for (int i = 0; i < undoStack.Count; i++) undoStack[i].Dispose();
@@ -705,8 +937,8 @@ public class ClayCube : MonoBehaviour
         bool undoReleased = !h0.tracked || near || h0.thumbUndo > undoPinchOff;
         if (UpdateHold(undoHold, undoActive, undoReleased, dt, undoHoldTime)) Undo();
 
-        bool toolActive = h0.tracked && !near && h0.thumbTool < toolPinchOn;
-        bool toolReleased = !h0.tracked || near || h0.thumbTool > toolPinchOff;
+        bool toolActive = h0.tracked && !near && h0.thumbTool < undoPinchOn;
+        bool toolReleased = !h0.tracked || near || h0.thumbTool > undoPinchOff;
         if (UpdateHold(toolHold, toolActive, toolReleased, dt, toolHoldTime)) ToggleTool();
     }
 
@@ -751,9 +983,12 @@ public class ClayCube : MonoBehaviour
             indicators[i].transform.position = hs.indexTip;
             indicators[i].transform.localScale = Vector3.one * diameter;
 
-            if (toolChanged)
+            // red = carve, green = add, blue = this hand is flat and acts as a flattening slab
+            Color c = hs.flat ? new Color(0.3f, 0.6f, 1f)
+                    : (tool == ClayTool.Carve ? new Color(1f, 0.35f, 0.3f) : new Color(0.3f, 1f, 0.4f));
+            if (toolChanged || c != lastIndicatorColor[i])
             {
-                Color c = tool == ClayTool.Carve ? new Color(1f, 0.35f, 0.3f) : new Color(0.3f, 1f, 0.4f);
+                lastIndicatorColor[i] = c;
                 var r = indicators[i].GetComponent<Renderer>();
                 r.GetPropertyBlock(indicatorBlock);
                 indicatorBlock.SetColor("_BaseColor", c);
@@ -770,6 +1005,10 @@ public class ClayCube : MonoBehaviour
         if (tmp.IsCreated) tmp.Dispose();
         if (capsules.IsCreated) capsules.Dispose();
         if (changed.IsCreated) changed.Dispose();
+        if (labels.IsCreated) labels.Dispose();
+        if (stack.IsCreated) stack.Dispose();
+        if (islandResult.IsCreated) islandResult.Dispose();
+        if (slabs.IsCreated) slabs.Dispose();
         if (strokeSnapshot.IsCreated) strokeSnapshot.Dispose();
         ClearUndo();
 
@@ -837,6 +1076,9 @@ public class ClayCube : MonoBehaviour
         public float3 origin;
         public float trunc;
         public int add;
+        public float addReach;
+        [ReadOnly] public NativeArray<Slab> slabs;
+        public int slabCount;
         public NativeArray<int> changed;
 
         public void Execute()
@@ -862,6 +1104,7 @@ public class ClayCube : MonoBehaviour
 
                     int idx = x + n * (y + n * z);
                     float v = sdf[idx];
+                    if (add != 0 && v > addReach) continue;   // add only next to clay that already exists
                     float nv = add != 0 ? math.min(v, d) : math.max(v, -d);
                     nv = math.clamp(nv, -trunc, trunc);
                     if (math.abs(nv - v) > 1e-6f)
@@ -871,6 +1114,104 @@ public class ClayCube : MonoBehaviour
                     }
                 }
             }
+
+            // Flat hands: remove clay inside each oriented box, which leaves a perfectly flat face.
+            for (int s = 0; s < slabCount; s++)
+            {
+                Slab sl = slabs[s];
+                float3 ext = math.abs(sl.ax) * sl.half.x + math.abs(sl.ay) * sl.half.y + math.abs(sl.az) * sl.half.z;
+                float3 lo = sl.center - ext - trunc;
+                float3 hi = sl.center + ext + trunc;
+                int3 i0 = math.max((int3)math.floor((lo - origin) / h), new int3(0));
+                int3 i1 = math.min((int3)math.ceil((hi - origin) / h), new int3(n - 1));
+
+                for (int z = i0.z; z <= i1.z; z++)
+                for (int y = i0.y; y <= i1.y; y++)
+                for (int x = i0.x; x <= i1.x; x++)
+                {
+                    float3 p = origin + new float3(x, y, z) * h;
+                    float3 q = p - sl.center;
+                    float3 l = new float3(math.dot(q, sl.ax), math.dot(q, sl.ay), math.dot(q, sl.az));
+                    float3 dd = math.abs(l) - sl.half;
+                    float d = math.length(math.max(dd, 0f)) + math.min(math.max(dd.x, math.max(dd.y, dd.z)), 0f);
+
+                    int idx = x + n * (y + n * z);
+                    float v = sdf[idx];
+                    float nv = math.clamp(math.max(v, -d), -trunc, trunc);
+                    if (math.abs(nv - v) > 1e-6f)
+                    {
+                        sdf[idx] = nv;
+                        changed[0] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Labels every connected group of inside voxels (6-connected), keeps the largest group and turns
+    /// every other group into empty space.
+    /// </summary>
+    [BurstCompile]
+    struct IslandJob : IJob
+    {
+        public NativeArray<float> sdf;
+        public NativeArray<int> labels;
+        public NativeArray<int> stack;
+        public NativeArray<int> result;
+        public int n;
+        public float trunc;
+
+        public void Execute()
+        {
+            int total = n * n * n;
+            int nn = n * n;
+            for (int i = 0; i < total; i++) labels[i] = 0;
+
+            int next = 0, best = 0, bestCount = 0;
+            for (int start = 0; start < total; start++)
+            {
+                if (sdf[start] >= 0f || labels[start] != 0) continue;
+
+                next++;
+                int count = 0;
+                int sp = 0;
+                stack[sp++] = start;
+                labels[start] = next;
+
+                while (sp > 0)
+                {
+                    int i = stack[--sp];
+                    count++;
+                    int x = i % n;
+                    int y = (i / n) % n;
+                    int z = i / nn;
+
+                    if (x > 0)     { int j = i - 1;  if (sdf[j] < 0f && labels[j] == 0) { labels[j] = next; stack[sp++] = j; } }
+                    if (x < n - 1) { int j = i + 1;  if (sdf[j] < 0f && labels[j] == 0) { labels[j] = next; stack[sp++] = j; } }
+                    if (y > 0)     { int j = i - n;  if (sdf[j] < 0f && labels[j] == 0) { labels[j] = next; stack[sp++] = j; } }
+                    if (y < n - 1) { int j = i + n;  if (sdf[j] < 0f && labels[j] == 0) { labels[j] = next; stack[sp++] = j; } }
+                    if (z > 0)     { int j = i - nn; if (sdf[j] < 0f && labels[j] == 0) { labels[j] = next; stack[sp++] = j; } }
+                    if (z < n - 1) { int j = i + nn; if (sdf[j] < 0f && labels[j] == 0) { labels[j] = next; stack[sp++] = j; } }
+                }
+
+                if (count > bestCount)
+                {
+                    bestCount = count;
+                    best = next;
+                }
+            }
+
+            int removed = 0;
+            for (int i = 0; i < total; i++)
+            {
+                if (labels[i] != 0 && labels[i] != best)
+                {
+                    sdf[i] = trunc;
+                    removed++;
+                }
+            }
+            result[0] = removed;
         }
     }
 

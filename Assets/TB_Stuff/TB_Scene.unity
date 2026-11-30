@@ -1267,9 +1267,11 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 1974743792}
+  - component: {fileID: 1974743796}
   - component: {fileID: 1974743794}
   - component: {fileID: 1974743789}
   - component: {fileID: 1974743793}
+  - component: {fileID: 1974743795}
   m_Layer: 0
   m_Name: ClayCube
   m_TagString: Untagged
@@ -1298,6 +1300,18 @@ MonoBehaviour:
   sculptingEnabled: 1
   tool: 0
   addRadius: 0.012
+  addTouchDistance: 0.008
+  addReach: 0.006
+  enableGestures: 0
+  keepSingleObject: 1
+  cleanupInterval: 0.4
+  autoFlatten: 1
+  flatStraightEnter: 0.93
+  flatStraightExit: 0.88
+  flatPlaneEnter: 0.025
+  flatPlaneExit: 0.04
+  flatHalfThickness: 0.014
+  flatPadding: 0.01
   toolHoldTime: 0.35
   toolFingerTip: 33
   showToolIndicators: 1
@@ -1350,6 +1364,7 @@ MonoBehaviour:
   maxScale: 5
   placementMode: 1
   modeHoldTime: 0.5
+  enableModeGesture: 0
   placementColor: {r: 0.5, g: 0.8, b: 1, a: 0.7529412}
   holdingColor: {r: 0.4, g: 1, b: 0.5, a: 0.7490196}
   scalingColor: {r: 1, g: 0.6, b: 0.2, a: 0.7490196}
@@ -1404,6 +1419,47 @@ MeshRenderer:
   m_SortingOrder: 0
   m_MaskInteraction: 0
   m_AdditionalVertexStreams: {fileID: 0}
+--- !u!114 &1974743795
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1974743788}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2e10192a54c991d4cba955111d098976, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ClayMenu
+  clay: {fileID: 0}
+  mover: {fileID: 0}
+  wristSkeleton: {fileID: 0}
+  pokeSkeleton: {fileID: 0}
+  head: {fileID: 0}
+  attachToWrist: 1
+  menuOnLeftHand: 1
+  heightAboveWrist: 0.05
+  distanceUpForearm: 0.07
+  palmAwayThreshold: 0.35
+  hideNearClay: 1
+  hideNearClayDistance: 0.12
+  floatingPositionInHeadSpace: {x: -0.25, y: -0.3, z: 0.5}
+  followSmoothing: 20
+  buttonSize: {x: 0.055, y: 0.035}
+  gap: 0.006
+  characterSize: 0.0025
+  fontSize: 64
+  pressDepth: 0.012
+  armDepth: 0.03
+  pokeBoneOverride: -1
+--- !u!33 &1974743796
+MeshFilter:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1974743788}
+  m_Mesh: {fileID: 0}
 --- !u!1 &2083251302
 GameObject:
   m_ObjectHideFlags: 0
