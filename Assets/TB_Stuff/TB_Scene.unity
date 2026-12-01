@@ -1298,10 +1298,6 @@ MonoBehaviour:
   leftSkeleton: {fileID: 527206354}
   rightSkeleton: {fileID: 2083251308}
   sculptingEnabled: 1
-  tool: 0
-  addRadius: 0.012
-  addTouchDistance: 0.008
-  addReach: 0.006
   enableGestures: 0
   keepSingleObject: 1
   cleanupInterval: 0.4
@@ -1312,8 +1308,6 @@ MonoBehaviour:
   flatPlaneExit: 0.04
   flatHalfThickness: 0.014
   flatPadding: 0.01
-  toolHoldTime: 0.35
-  toolFingerTip: 33
   showToolIndicators: 1
   fingerRadius: 0.009
   palmRadius: 0.015
@@ -1433,18 +1427,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::ClayMenu
   clay: {fileID: 0}
   mover: {fileID: 0}
-  wristSkeleton: {fileID: 0}
-  pokeSkeleton: {fileID: 0}
   head: {fileID: 0}
-  attachToWrist: 1
-  menuOnLeftHand: 1
-  heightAboveWrist: 0.05
-  distanceUpForearm: 0.07
-  palmAwayThreshold: 0.35
-  hideNearClay: 1
-  hideNearClayDistance: 0.12
   floatingPositionInHeadSpace: {x: -0.25, y: -0.3, z: 0.5}
-  followSmoothing: 20
   buttonSize: {x: 0.055, y: 0.035}
   gap: 0.006
   characterSize: 0.0025

@@ -6,7 +6,6 @@ using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-public enum ClayTool { Carve, Add }
 public enum ClayStartShape { Box, Sphere }
 
 /// <summary>
@@ -17,15 +16,13 @@ public enum ClayStartShape { Box, Sphere }
 ///  - The clay is a grid of signed-distance values (negative = inside clay). It starts as a box or sphere.
 ///  - CARVE tool: every finger segment and the palm remove clay where they overlap it. Press your hand
 ///    against the real object and the clay is cut away to the shape of your hand. A flat palm cuts flat faces.
-///  - ADD tool: the fingertips add clay around themselves (like drawing with a ball of clay).
-///  - Because it is a volume and not a stretched surface, clay can be removed or added anywhere, in any
-///    direction, so shapes no longer collapse towards a ball and boxes stay boxy.
+///  - Because it is a volume and not a stretched surface, clay can be carved in any direction, so
+///    shapes no longer collapse towards a ball and boxes stay boxy.
 ///  - The surface is rebuilt (surface nets) only in the chunks near your hands.
 ///
 /// Gestures (left hand, held about 0.35 s, with the hand away from the clay):
 ///  - Thumb + ring finger:  undo last stroke
-///  - Thumb + pinky:        switch tool between Carve and Add (red cursor dots = carve, green = add)
-/// Left controller: X = undo, left thumbstick click = switch tool.
+/// Left controller: X = undo.
 /// ClayCubeMover (placement mode, Y / left middle pinch) works unchanged with this script.
 ///
 /// Tint: ClayCubeMover tints this object's own renderer; this script copies that tint to the chunk meshes.
@@ -37,7 +34,7 @@ public class ClayCube : MonoBehaviour
     public ClayStartShape startShape = ClayStartShape.Box;
     [Tooltip("Starting box edge length / sphere diameter in meters (before transform scale).")]
     public float size = 0.2f;
-    [Tooltip("Empty space around the starting shape, so clay can be added outside it (meters).")]
+    [Tooltip("Extra voxel volume around the starting shape for carving (meters).")]
     public float padding = 0.06f;
     [Tooltip("Voxel size in meters. 0.004 = 4 mm. Raise to 0.005-0.006 if it is slow on the headset.")]
     public float voxelSize = 0.004f;
@@ -50,15 +47,8 @@ public class ClayCube : MonoBehaviour
     [Tooltip("When false, hands pass through the clay without touching it (used while placing the cube).")]
     public bool sculptingEnabled = true;
 
-    [Header("Tool")]
-    public ClayTool tool = ClayTool.Carve;
-    [Tooltip("Radius (meters) of the clay ball added around each fingertip in Add mode.")]
-    public float addRadius = 0.010f;
-    [Tooltip("A fingertip only adds clay when it is within this distance (meters) of the existing surface, or inside the clay. Hovering further away does nothing.")]
-    public float addTouchDistance = 0.008f;
-    [Tooltip("Clay is only added to voxels within this distance (meters) of the existing surface, so it always grows from what is already there.")]
-    public float addReach = 0.006f;
-    [Tooltip("Pinch gestures for undo / switching tool. Off by default: use ClayMenu instead.")]
+    [Header("Undo")]
+    [Tooltip("Pinch gesture for undo. Off by default: use ClayMenu instead.")]
     public bool enableGestures = false;
 
     [Header("One object")]
@@ -68,7 +58,7 @@ public class ClayCube : MonoBehaviour
     public float cleanupInterval = 0.4f;
 
     [Header("Flatten (flat hand)")]
-    [Tooltip("In Carve mode, a hand held flat with the fingers stretched out becomes a flat slab. Pressing it into the clay leaves a perfectly flat surface. The cursor dot on that hand turns blue.")]
+    [Tooltip("A hand held flat with the fingers stretched out becomes a flat slab. Pressing it into the clay leaves a perfectly flat surface. The cursor dot on that hand turns blue.")]
     public bool autoFlatten = true;
     [Tooltip("How straight every finger must be to start flattening (1 = perfectly straight).")]
     [Range(0.5f, 1f)] public float flatStraightEnter = 0.93f;
@@ -81,10 +71,7 @@ public class ClayCube : MonoBehaviour
     public float flatHalfThickness = 0.014f;
     [Tooltip("Extra length (meters) of the slab past the fingertips and behind the wrist.")]
     public float flatPadding = 0.01f;
-    public float toolHoldTime = 0.35f;
-    [Tooltip("Left-hand fingertip that pinches with the thumb to switch tool.")]
-    public OVRSkeleton.BoneId toolFingerTip = OVRSkeleton.BoneId.Hand_PinkyTip;
-    [Tooltip("Small dots on the index fingertips: red = carve, green = add.")]
+    [Tooltip("Small red dots mark the index fingertips while carving.")]
     public bool showToolIndicators = true;
 
     [Header("Hand collision (meters)")]
@@ -136,12 +123,6 @@ public class ClayCube : MonoBehaviour
         { OVRSkeleton.BoneId.Hand_Ring1,     OVRSkeleton.BoneId.Hand_Pinky1 },
     };
 
-    static readonly OVRSkeleton.BoneId[] tipBones =
-    {
-        OVRSkeleton.BoneId.Hand_ThumbTip, OVRSkeleton.BoneId.Hand_IndexTip, OVRSkeleton.BoneId.Hand_MiddleTip,
-        OVRSkeleton.BoneId.Hand_RingTip,  OVRSkeleton.BoneId.Hand_PinkyTip,
-    };
-
     struct Capsule
     {
         public float3 a;
@@ -174,7 +155,6 @@ public class ClayCube : MonoBehaviour
         public Vector3 wrist;
         public Vector3 indexTip;
         public float thumbUndo = 1f;
-        public float thumbTool = 1f;
         public bool flat;   // hand is held flat with the fingers stretched out
     }
 
@@ -225,7 +205,6 @@ public class ClayCube : MonoBehaviour
     int3 strokeLo, strokeHi;
     readonly List<NativeArray<float>> undoStack = new List<NativeArray<float>>();
     readonly HoldState undoHold = new HoldState();
-    readonly HoldState toolHold = new HoldState();
 
     // ---- per-frame scratch
     readonly HandState handL = new HandState();
@@ -242,7 +221,6 @@ public class ClayCube : MonoBehaviour
     static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
     GameObject[] indicators;
     MaterialPropertyBlock indicatorBlock;
-    ClayTool indicatorTool = (ClayTool)(-1);
     readonly Color[] lastIndicatorColor = new Color[2];
 
     // ------------------------------------------------------------------ setup
@@ -314,9 +292,7 @@ public class ClayCube : MonoBehaviour
 
         if (enableGestures) UpdateGestures(dt);
         if (OVRInput.GetDown(OVRInput.Button.Three)) Undo();                       // left controller X
-        if (OVRInput.GetDown(OVRInput.Button.PrimaryThumbstick)) ToggleTool();     // left stick click
-
-        if (keepSingleObject && needsCleanup && tool == ClayTool.Carve && Time.time >= nextCleanup)
+        if (keepSingleObject && needsCleanup && Time.time >= nextCleanup)
         {
             nextCleanup = Time.time + cleanupInterval;
             RemoveFloatingPieces();
@@ -336,8 +312,6 @@ public class ClayCube : MonoBehaviour
                 h = h,
                 origin = origin,
                 trunc = trunc,
-                add = tool == ClayTool.Add ? 1 : 0,
-                addReach = addReach / Mathf.Max(0.0001f, transform.lossyScale.x),
                 slabs = slabs,
                 slabCount = slabCount,
                 changed = changed
@@ -537,12 +511,10 @@ public class ClayCube : MonoBehaviour
         int tt = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_ThumbTip, xrNumbering);
         int it = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_IndexTip, xrNumbering);
         int ut = HandBoneIds.ToIndex(undoFingerTip, xrNumbering);
-        int tl = HandBoneIds.ToIndex(toolFingerTip, xrNumbering);
         UpdateFlat(hs);
         if (boneHave[wr]) hs.wrist = bonePos[wr];
         hs.indexTip = boneHave[it] ? bonePos[it] : hs.wrist;
         hs.thumbUndo = (boneHave[tt] && boneHave[ut]) ? Vector3.Distance(bonePos[tt], bonePos[ut]) : 1f;
-        hs.thumbTool = (boneHave[tt] && boneHave[tl]) ? Vector3.Distance(bonePos[tt], bonePos[tl]) : 1f;
 
         float scale = transform.lossyScale.x;
 
@@ -555,7 +527,7 @@ public class ClayCube : MonoBehaviour
                     maxMove = Mathf.Max(maxMove, Vector3.Distance(bonePos[i], hs.prev[i]));
         }
 
-        float stepSize = (tool == ClayTool.Add ? addRadius : fingerRadius) * 0.8f;
+        float stepSize = fingerRadius * 0.8f;
         int steps = 1;
         if (hs.prevValid && maxMove < 0.5f) // ignore tracking jumps
             steps = Mathf.Clamp(Mathf.CeilToInt(maxMove / stepSize), 1, Mathf.Max(1, maxSubSteps));
@@ -585,7 +557,7 @@ public class ClayCube : MonoBehaviour
     void BuildHandShapes(float scale, HandState hs)
     {
         // A flat hand becomes one flat slab; anything else is the usual set of finger/palm capsules.
-        if (hs.flat && tool == ClayTool.Carve && AddSlab(scale)) return;
+        if (hs.flat && AddSlab(scale)) return;
         BuildHandCapsules(scale);
     }
 
@@ -593,7 +565,7 @@ public class ClayCube : MonoBehaviour
     // and a little hysteresis so it does not flicker on and off.
     void UpdateFlat(HandState hs)
     {
-        if (!autoFlatten || tool != ClayTool.Carve) { hs.flat = false; return; }
+        if (!autoFlatten) { hs.flat = false; return; }
 
         int wr = Idx(OVRSkeleton.BoneId.Hand_WristRoot);
         int mi1 = Idx(OVRSkeleton.BoneId.Hand_Middle1);
@@ -689,42 +661,8 @@ public class ClayCube : MonoBehaviour
         return true;
     }
 
-    // Trilinear sample of the clay field at a local-space point (negative = inside the clay).
-    // Outside the volume this returns the truncation value (far from the clay).
-    float SampleSdf(float3 local)
-    {
-        float3 g = (local - origin) / h;
-        int3 i0 = (int3)math.floor(g);
-        if (math.any(i0 < new int3(0)) || math.any(i0 >= new int3(n - 1))) return trunc;
-
-        float3 f = g - (float3)i0;
-        int b = i0.x + n * (i0.y + n * i0.z);
-        int nn = n * n;
-
-        float c00 = math.lerp(sdf[b],           sdf[b + 1],           f.x);
-        float c10 = math.lerp(sdf[b + n],       sdf[b + n + 1],       f.x);
-        float c01 = math.lerp(sdf[b + nn],      sdf[b + nn + 1],      f.x);
-        float c11 = math.lerp(sdf[b + nn + n],  sdf[b + nn + n + 1],  f.x);
-        return math.lerp(math.lerp(c00, c10, f.y), math.lerp(c01, c11, f.y), f.z);
-    }
-
     void BuildHandCapsules(float scale)
     {
-        if (tool == ClayTool.Add)
-        {
-            for (int i = 0; i < tipBones.Length; i++)
-            {
-                int bi = HandBoneIds.ToIndex(tipBones[i], xrNumbering);
-                if (bi >= boneHave.Length || !boneHave[bi]) continue;
-
-                // Only add when the fingertip is touching the existing clay: on or just outside the
-                // surface, or inside it. A fingertip floating in the air does nothing.
-                if (SampleSdf(localPos[bi]) > addTouchDistance / scale) continue;
-                AddCapsule(tipBones[i], tipBones[i], addRadius, scale);
-            }
-            return;
-        }
-
         for (int f = 0; f < fingerChains.Length; f++)
         {
             var chain = fingerChains[f];
@@ -888,23 +826,10 @@ public class ClayCube : MonoBehaviour
         }
     }
 
-    public void SetTool(ClayTool t)
-    {
-        if (tool == t) return;
-        tool = t;
-        Debug.Log("ClayCube: tool = " + tool);
-    }
-
     void ClearUndo()
     {
         for (int i = 0; i < undoStack.Count; i++) undoStack[i].Dispose();
         undoStack.Clear();
-    }
-
-    public void ToggleTool()
-    {
-        tool = tool == ClayTool.Carve ? ClayTool.Add : ClayTool.Carve;
-        Debug.Log("ClayCube: tool = " + tool);
     }
 
     // ---------------------------------------------------------------- gestures
@@ -937,9 +862,6 @@ public class ClayCube : MonoBehaviour
         bool undoReleased = !h0.tracked || near || h0.thumbUndo > undoPinchOff;
         if (UpdateHold(undoHold, undoActive, undoReleased, dt, undoHoldTime)) Undo();
 
-        bool toolActive = h0.tracked && !near && h0.thumbTool < undoPinchOn;
-        bool toolReleased = !h0.tracked || near || h0.thumbTool > undoPinchOff;
-        if (UpdateHold(toolHold, toolActive, toolReleased, dt, toolHoldTime)) ToggleTool();
     }
 
     float DistanceToCube(Vector3 worldPoint)
@@ -964,14 +886,12 @@ public class ClayCube : MonoBehaviour
                 var go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
                 var col = go.GetComponent<Collider>();
                 if (col != null) Destroy(col);
-                go.name = "ClayToolIndicator";
+                go.name = "ClayCarveIndicator";
                 indicators[i] = go;
             }
         }
 
-        float diameter = 2f * (tool == ClayTool.Add ? addRadius : fingerRadius);
-        bool toolChanged = indicatorTool != tool;
-        indicatorTool = tool;
+        float diameter = 2f * fingerRadius;
 
         for (int i = 0; i < 2; i++)
         {
@@ -983,10 +903,9 @@ public class ClayCube : MonoBehaviour
             indicators[i].transform.position = hs.indexTip;
             indicators[i].transform.localScale = Vector3.one * diameter;
 
-            // red = carve, green = add, blue = this hand is flat and acts as a flattening slab
-            Color c = hs.flat ? new Color(0.3f, 0.6f, 1f)
-                    : (tool == ClayTool.Carve ? new Color(1f, 0.35f, 0.3f) : new Color(0.3f, 1f, 0.4f));
-            if (toolChanged || c != lastIndicatorColor[i])
+            // Blue indicates a flat hand acting as a flattening slab.
+            Color c = hs.flat ? new Color(0.3f, 0.6f, 1f) : new Color(1f, 0.35f, 0.3f);
+            if (c != lastIndicatorColor[i])
             {
                 lastIndicatorColor[i] = c;
                 var r = indicators[i].GetComponent<Renderer>();
@@ -1061,8 +980,7 @@ public class ClayCube : MonoBehaviour
     }
 
     /// <summary>
-    /// Carve: remove clay where a capsule is (sdf = max(sdf, -d)).
-    /// Add: add clay inside a capsule (sdf = min(sdf, d)).
+    /// Remove clay where a capsule is (sdf = max(sdf, -d)).
     /// Only voxels near each capsule are touched.
     /// </summary>
     [BurstCompile]
@@ -1075,8 +993,6 @@ public class ClayCube : MonoBehaviour
         public float h;
         public float3 origin;
         public float trunc;
-        public int add;
-        public float addReach;
         [ReadOnly] public NativeArray<Slab> slabs;
         public int slabCount;
         public NativeArray<int> changed;
@@ -1104,8 +1020,7 @@ public class ClayCube : MonoBehaviour
 
                     int idx = x + n * (y + n * z);
                     float v = sdf[idx];
-                    if (add != 0 && v > addReach) continue;   // add only next to clay that already exists
-                    float nv = add != 0 ? math.min(v, d) : math.max(v, -d);
+                    float nv = math.max(v, -d);
                     nv = math.clamp(nv, -trunc, trunc);
                     if (math.abs(nv - v) > 1e-6f)
                     {
