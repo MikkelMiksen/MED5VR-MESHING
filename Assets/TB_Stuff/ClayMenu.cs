@@ -1,8 +1,13 @@
 using UnityEngine;
 
 /// <summary>
-/// A floating button panel for carving, moving the clay, and undoing strokes.
-/// Poke buttons with either index finger. Hold the Drag button to reposition the panel.
+/// A floating button panel for the clay: "Move cube" (placement mode on/off) and "Undo".
+///
+/// The panel hangs in the room in front of you when the app starts and always turns to face you.
+/// Poke a button with an index fingertip to press it.
+/// To put the panel somewhere else: pinch (thumb + index) the handle bar along its top edge, drag, and
+/// let go. Either hand works. (If you also use Move cube, keep the panel away from the clay, because a
+/// pinch near the clay moves the clay.)
 ///
 /// Setup: add this to the same GameObject as ClayCube (and ClayCubeMover). The references fill in
 /// automatically. The panel builds itself from Unity primitives.
@@ -16,14 +21,20 @@ public class ClayMenu : MonoBehaviour
     public OVRSkeleton rightSkeleton;
     public Transform head;              // leave empty to use Camera.main
 
-    [Header("Floating placement")]
-    [Tooltip("Initial position in front of you, in head space (right, up, forward). Hold Drag to reposition.")]
-    public Vector3 floatingPositionInHeadSpace = new Vector3(-0.25f, -0.3f, 0.5f);
+    [Header("Placement")]
+    [Tooltip("Where the panel appears at start, in head space: right, up, forward (meters).")]
+    public Vector3 startPositionInHeadSpace = new Vector3(-0.25f, -0.15f, 0.50f);
+    [Tooltip("Keep the panel turned towards you. It only turns left/right, so it always stays upright.")]
+    public bool faceYou = true;
+    public float faceSmoothing = 10f;
+    [Tooltip("How far (meters) outside the handle bar a pinch still grabs it.")]
+    public float grabMargin = 0.03f;
 
     [Header("Look")]
-    public Vector2 buttonSize = new Vector2(0.055f, 0.035f);
+    public Vector2 buttonSize = new Vector2(0.08f, 0.05f);
+    public float handleHeight = 0.025f;
     public float gap = 0.006f;
-    public float characterSize = 0.0025f;
+    public float characterSize = 0.003f;
     public int fontSize = 64;
 
     [Header("Poking")]
@@ -34,10 +45,13 @@ public class ClayMenu : MonoBehaviour
     [Tooltip("Only if the wrong finger presses the buttons: type the joint number of the finger you want. -1 = automatic (index fingertip).")]
     public int pokeBoneOverride = -1;
 
-    enum Btn { Carve = 0, Move = 1, Undo = 2, Drag = 3 }
-    const int ButtonCount = 4;
+    enum Btn { MoveCube = 0, Undo = 1, Shape = 2 }
+    const int ButtonCount = 3;
 
     Transform panel;
+    Renderer handleRend;
+    float handleY;
+    Vector2 handleSize;
     readonly Vector2[] btnPos = new Vector2[ButtonCount];
     readonly Renderer[] btnRend = new Renderer[ButtonCount];
     readonly TextMesh[] btnText = new TextMesh[ButtonCount];
@@ -46,22 +60,30 @@ public class ClayMenu : MonoBehaviour
     readonly float[] flashUntil = new float[ButtonCount];
     readonly Color[] lastColor = new Color[ButtonCount];
     readonly string[] lastLabel = new string[ButtonCount];
+    Color lastHandleColor = new Color(-1f, -1f, -1f, -1f);
     MaterialPropertyBlock mpb;
 
-    bool floatingPlaced;
+    [Tooltip("Wait this long after start before placing, so headset tracking has settled (fixes spawning on the floor).")]
+    public float placeDelay = 1.0f;
+
+    bool placed;
     bool loggedBones;
-    bool dragging;
-    OVRSkeleton dragSkeleton;
-    Vector3 dragOffset;
+    bool handleHover;
+    readonly OVRHand[] ovrHands = new OVRHand[2];       // 0 = left, 1 = right
+    readonly bool[] pinching = new bool[2];
+    readonly bool[] wasPinching = new bool[2];
+    readonly bool[] dragging = new bool[2];
+    readonly Vector3[] pinchPoint = new Vector3[2];
+    readonly Vector3[] dragOffset = new Vector3[2];
     readonly Vector3[] tips = new Vector3[2];
-    readonly OVRSkeleton[] tipHands = new OVRSkeleton[2];
 
     static readonly Color Idle = new Color(0.22f, 0.24f, 0.30f);
-    static readonly Color Selected = new Color(0.20f, 0.65f, 0.35f);
     static readonly Color MoveOn = new Color(1.00f, 0.60f, 0.20f);
     static readonly Color Hover = new Color(0.40f, 0.50f, 0.85f);
     static readonly Color Flash = new Color(0.95f, 0.95f, 1.00f);
     static readonly Color Backing = new Color(0.07f, 0.07f, 0.09f);
+    static readonly Color HandleIdle = new Color(0.35f, 0.35f, 0.42f);
+    static readonly Color HandleDrag = new Color(1.00f, 0.60f, 0.20f);
 
     void Start()
     {
@@ -76,6 +98,9 @@ public class ClayMenu : MonoBehaviour
         if (leftSkeleton == null) leftSkeleton = clay.leftSkeleton;
         if (rightSkeleton == null) rightSkeleton = clay.rightSkeleton;
 
+        ovrHands[0] = leftSkeleton != null ? leftSkeleton.GetComponentInParent<OVRHand>() : null;
+        ovrHands[1] = rightSkeleton != null ? rightSkeleton.GetComponentInParent<OVRHand>() : null;
+
         mpb = new MaterialPropertyBlock();
         BuildPanel();
     }
@@ -83,6 +108,12 @@ public class ClayMenu : MonoBehaviour
     void OnDestroy()
     {
         if (panel != null) Destroy(panel.gameObject);
+    }
+
+    /// <summary>Bring the panel back to its starting position in front of you.</summary>
+    public void Recenter()
+    {
+        placed = false;
     }
 
     // ------------------------------------------------------------------ build
@@ -94,19 +125,25 @@ public class ClayMenu : MonoBehaviour
 
         panel = new GameObject("ClayMenuPanel").transform;
 
-        float w = 2f * buttonSize.x + 3f * gap;
-        float hgt = 2f * buttonSize.y + 3f * gap;
-        MakeCube("Backing", panel, new Vector3(0f, 0f, 0.004f), new Vector3(w, hgt, 0.004f), Backing);
+        float w = 3f * buttonSize.x + 4f * gap;
+        float totalH = buttonSize.y + handleHeight + 3f * gap;
+        MakeCube("Backing", panel, new Vector3(0f, 0f, 0.004f), new Vector3(w, totalH, 0.004f), Backing);
 
-        // Layout, seen from the viewer: top row Carve | Move, bottom row Undo | Drag
-        float dx = buttonSize.x * 0.5f + gap * 0.5f;
-        float dy = buttonSize.y * 0.5f + gap * 0.5f;
-        btnPos[(int)Btn.Carve] = new Vector2(-dx, dy);
-        btnPos[(int)Btn.Move] = new Vector2(dx, dy);
-        btnPos[(int)Btn.Undo] = new Vector2(-dx, -dy);
-        btnPos[(int)Btn.Drag] = new Vector2(dx, -dy);
+        // Handle bar along the top: pinch it and drag to move the whole panel.
+        handleY = totalH * 0.5f - gap - handleHeight * 0.5f;
+        handleSize = new Vector2(w - 2f * gap, handleHeight);
+        handleRend = MakeCube("Handle", panel, new Vector3(0f, handleY, 0f),
+                              new Vector3(handleSize.x, handleSize.y, 0.004f), HandleIdle);
+        MakeLabel(font, panel, new Vector3(0f, handleY, -0.0035f), "pinch here and drag to move", characterSize * 0.6f);
 
-        string[] labels = { "Carve", "Move: OFF", "Undo", "Drag" };
+        // Buttons underneath, seen from the viewer: Move cube | Undo
+        float btnY = -totalH * 0.5f + gap + buttonSize.y * 0.5f;
+        float dx = buttonSize.x + gap;
+        btnPos[(int)Btn.MoveCube] = new Vector2(-dx, btnY);
+        btnPos[(int)Btn.Undo] = new Vector2(0f, btnY);
+        btnPos[(int)Btn.Shape] = new Vector2(dx, btnY);
+
+        string[] labels = { "Move cube\nOFF", "Undo", "Shape\nBOX" };
         for (int i = 0; i < ButtonCount; i++)
         {
             var root = new GameObject("Button " + (Btn)i).transform;
@@ -114,27 +151,12 @@ public class ClayMenu : MonoBehaviour
             root.localPosition = new Vector3(btnPos[i].x, btnPos[i].y, 0f);
 
             btnRend[i] = MakeCube("Face", root, Vector3.zero, new Vector3(buttonSize.x, buttonSize.y, 0.004f), Idle);
-
-            var labelGo = new GameObject("Label");
-            labelGo.transform.SetParent(root, false);
-            labelGo.transform.localPosition = new Vector3(0f, 0f, -0.0035f);
-            var tm = labelGo.AddComponent<TextMesh>();
-            tm.anchor = TextAnchor.MiddleCenter;
-            tm.alignment = TextAlignment.Center;
-            tm.characterSize = characterSize;
-            tm.fontSize = fontSize;
-            tm.color = Color.white;
-            tm.text = labels[i];
-            if (font != null)
-            {
-                tm.font = font;
-                labelGo.GetComponent<MeshRenderer>().sharedMaterial = font.material;
-            }
-            btnText[i] = tm;
+            btnText[i] = MakeLabel(font, root, new Vector3(0f, 0f, -0.0035f), labels[i], characterSize);
             lastLabel[i] = labels[i];
             lastColor[i] = new Color(-1f, -1f, -1f, -1f);
         }
 
+        panel.gameObject.SetActive(false);
     }
 
     Renderer MakeCube(string name, Transform parent, Vector3 localPos, Vector3 localScale, Color color)
@@ -149,6 +171,26 @@ public class ClayMenu : MonoBehaviour
         var r = go.GetComponent<Renderer>();
         SetColor(r, color);
         return r;
+    }
+
+    TextMesh MakeLabel(Font font, Transform parent, Vector3 localPos, string text, float size)
+    {
+        var go = new GameObject("Label");
+        go.transform.SetParent(parent, false);
+        go.transform.localPosition = localPos;
+        var tm = go.AddComponent<TextMesh>();
+        tm.anchor = TextAnchor.MiddleCenter;
+        tm.alignment = TextAlignment.Center;
+        tm.characterSize = size;
+        tm.fontSize = fontSize;
+        tm.color = Color.white;
+        tm.text = text;
+        if (font != null)
+        {
+            tm.font = font;
+            go.GetComponent<MeshRenderer>().sharedMaterial = font.material;
+        }
+        return tm;
     }
 
     void SetColor(Renderer r, Color c)
@@ -168,21 +210,43 @@ public class ClayMenu : MonoBehaviour
         if (head == null) return;
 
         LogBonesOnce();
-
-        if (!floatingPlaced)
+        if (!placed)
         {
-            floatingPlaced = true;
-            Vector3 flatFwd = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
-            if (flatFwd.sqrMagnitude < 0.01f) flatFwd = Vector3.forward;
-            Vector3 right = Vector3.Cross(Vector3.up, flatFwd);
-            Vector3 pos = head.position + right * floatingPositionInHeadSpace.x
-                                        + Vector3.up * floatingPositionInHeadSpace.y
-                                        + flatFwd * floatingPositionInHeadSpace.z;
-            panel.SetPositionAndRotation(pos, Quaternion.LookRotation(flatFwd, Vector3.up));
+            if (Time.time < placeDelay || head.position.y < 0.3f) return;   // tracking not ready yet
+            Place();
         }
 
+        ReadPinches();
+        UpdateDragging();
+        if (faceYou) FaceHead(false);
         UpdatePoking();
         UpdateVisuals();
+    }
+
+    void Place()
+    {
+        placed = true;
+        Vector3 flatFwd = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
+        if (flatFwd.sqrMagnitude < 0.01f) flatFwd = Vector3.forward;
+        Vector3 right = Vector3.Cross(Vector3.up, flatFwd);
+
+        panel.position = head.position + right * startPositionInHeadSpace.x
+                                       + Vector3.up * startPositionInHeadSpace.y
+                                       + flatFwd * startPositionInHeadSpace.z;
+        FaceHead(true);
+        panel.gameObject.SetActive(true);
+    }
+
+    // The panel's forward axis points away from the viewer, so its text reads correctly from the front.
+    void FaceHead(bool snap)
+    {
+        Vector3 away = panel.position - head.position;
+        away.y = 0f;
+        if (away.sqrMagnitude < 1e-4f) return;
+
+        Quaternion target = Quaternion.LookRotation(away.normalized, Vector3.up);
+        panel.rotation = snap ? target
+                              : Quaternion.Slerp(panel.rotation, target, 1f - Mathf.Exp(-faceSmoothing * Time.deltaTime));
     }
 
     void LogBonesOnce()
@@ -192,9 +256,84 @@ public class ClayMenu : MonoBehaviour
         bool xr = HandBoneIds.IsOpenXr(rightSkeleton);
         int id = pokeBoneOverride >= 0 ? pokeBoneOverride
                                        : HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_IndexTip, xr);
-        Debug.Log($"ClayMenu: poke hand skeleton has {rightSkeleton.Bones.Count} joints " +
+        Debug.Log($"ClayMenu: hand skeleton has {rightSkeleton.Bones.Count} joints " +
                   $"({(xr ? "OpenXR" : "classic")} numbering), pressing with joint {id}");
     }
+
+    // ---------------------------------------------------------------- pinching
+
+    void ReadPinches()
+    {
+        for (int h = 0; h < 2; h++)
+            pinching[h] = GetPinch(h, out pinchPoint[h]);
+    }
+
+    // Thumb + index pinch. Meta's own pinch state is used when available.
+    bool GetPinch(int h, out Vector3 point)
+    {
+        point = default;
+        OVRSkeleton s = h == 0 ? leftSkeleton : rightSkeleton;
+        if (s == null || !s.IsInitialized || !s.IsDataValid) return false;
+
+        bool xr = HandBoneIds.IsOpenXr(s);
+        int idThumb = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_ThumbTip, xr);
+        int idIndex = HandBoneIds.ToIndex(OVRSkeleton.BoneId.Hand_IndexTip, xr);
+
+        Transform thumb = null, index = null;
+        var bones = s.Bones;
+        for (int i = 0; i < bones.Count; i++)
+        {
+            int id = (int)bones[i].Id;
+            if (id == idThumb) thumb = bones[i].Transform;
+            else if (id == idIndex) index = bones[i].Transform;
+        }
+        if (thumb == null || index == null) return false;
+
+        point = (thumb.position + index.position) * 0.5f;
+
+        var ovr = ovrHands[h];
+        if (ovr != null && ovr.IsTracked) return ovr.GetFingerIsPinching(OVRHand.HandFinger.Index);
+        return Vector3.Distance(thumb.position, index.position) < 0.025f;
+    }
+
+    bool PointInHandle(Vector3 world)
+    {
+        Vector3 l = panel.InverseTransformPoint(world);
+        return Mathf.Abs(l.x) < handleSize.x * 0.5f + grabMargin &&
+               Mathf.Abs(l.y - handleY) < handleSize.y * 0.5f + grabMargin &&
+               Mathf.Abs(l.z) < 0.06f;
+    }
+
+    void UpdateDragging()
+    {
+        handleHover = false;
+        for (int h = 0; h < 2; h++)
+        {
+            bool rising = pinching[h] && !wasPinching[h];
+            wasPinching[h] = pinching[h];
+
+            if (!pinching[h])
+            {
+                dragging[h] = false;
+                continue;
+            }
+
+            bool inHandle = PointInHandle(pinchPoint[h]);
+            if (inHandle) handleHover = true;
+
+            if (dragging[h])
+            {
+                panel.position = pinchPoint[h] + dragOffset[h];
+            }
+            else if (rising && inHandle && !dragging[0] && !dragging[1])
+            {
+                dragging[h] = true;
+                dragOffset[h] = panel.position - pinchPoint[h];
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- poking
 
     bool TryGetIndexTip(OVRSkeleton s, out Vector3 tip)
     {
@@ -218,47 +357,25 @@ public class ClayMenu : MonoBehaviour
 
     void UpdatePoking()
     {
+        // A hand that is pinching is not poking (it may be dragging the panel or moving the cube).
         int tipCount = 0;
-        if (TryGetIndexTip(rightSkeleton, out Vector3 t0))
+        for (int h = 0; h < 2; h++)
         {
-            tips[tipCount] = t0;
-            tipHands[tipCount++] = rightSkeleton;
+            if (pinching[h]) continue;
+            if (TryGetIndexTip(h == 0 ? leftSkeleton : rightSkeleton, out Vector3 t)) tips[tipCount++] = t;
         }
-        if (TryGetIndexTip(leftSkeleton, out Vector3 t1))
-        {
-            tips[tipCount] = t1;
-            tipHands[tipCount++] = leftSkeleton;
-        }
-
-        if (dragging)
-        {
-            if (dragSkeleton == null || !TryGetIndexTip(dragSkeleton, out Vector3 dragTip))
-            {
-                dragging = false;
-                armed[(int)Btn.Drag] = true;
-                return;
-            }
-
-            panel.position = dragTip + dragOffset;
-            float depth = -panel.InverseTransformPoint(dragTip).z;
-            if (depth < -0.02f || depth > armDepth)
-            {
-                dragging = false;
-                dragSkeleton = null;
-                armed[(int)Btn.Drag] = true;
-                return;
-            }
-
-            System.Array.Clear(hover, 0, hover.Length);
-            hover[(int)Btn.Drag] = true;
-            return;
-        }
+        bool locked = dragging[0] || dragging[1];
 
         for (int b = 0; b < ButtonCount; b++)
         {
-            bool hovering = false, inPress = false;
-            int pressTip = -1;
+            if (locked)
+            {
+                hover[b] = false;
+                armed[b] = false;
+                continue;
+            }
 
+            bool hovering = false, inPress = false;
             for (int k = 0; k < tipCount; k++)
             {
                 Vector3 l = panel.InverseTransformPoint(tips[k]);
@@ -268,27 +385,14 @@ public class ClayMenu : MonoBehaviour
                 if (!inside || depth < -0.02f) continue;
 
                 if (depth < armDepth) hovering = true;
-                if (depth <= pressDepth)
-                {
-                    inPress = true;
-                    pressTip = k;
-                }
+                if (depth <= pressDepth) inPress = true;
             }
 
             if (!hovering) armed[b] = true;
             if (inPress && armed[b])
             {
                 armed[b] = false;
-                if ((Btn)b == Btn.Drag)
-                {
-                    dragging = true;
-                    dragSkeleton = tipHands[pressTip];
-                    dragOffset = panel.position - tips[pressTip];
-                }
-                else
-                {
-                    Press((Btn)b);
-                }
+                Press((Btn)b);
                 flashUntil[b] = Time.time + 0.15f;
             }
             hover[b] = hovering;
@@ -299,16 +403,16 @@ public class ClayMenu : MonoBehaviour
     {
         switch (b)
         {
-            case Btn.Carve:
-                if (mover != null) mover.SetPlacementMode(false);
-                else clay.sculptingEnabled = true;
-                break;
-            case Btn.Move:
+            case Btn.MoveCube:
                 if (mover != null) mover.SetPlacementMode(!mover.placementMode);
                 else clay.sculptingEnabled = !clay.sculptingEnabled;
                 break;
-            case Btn.Undo:  clay.Undo(); break;
-            case Btn.Drag:  break;
+            case Btn.Undo:
+                clay.Undo();
+                break;
+            case Btn.Shape:
+                clay.ToggleStartShape();
+                break;
         }
     }
 
@@ -318,10 +422,7 @@ public class ClayMenu : MonoBehaviour
 
         for (int b = 0; b < ButtonCount; b++)
         {
-            Color baseColor = Idle;
-            if (b == (int)Btn.Carve && !moving) baseColor = Selected;
-            else if (b == (int)Btn.Move && moving) baseColor = MoveOn;
-
+            Color baseColor = (b == (int)Btn.MoveCube && moving) ? MoveOn : Idle;
             Color c = Time.time < flashUntil[b] ? Flash : (hover[b] ? Color.Lerp(baseColor, Hover, 0.6f) : baseColor);
             if (c != lastColor[b])
             {
@@ -330,11 +431,25 @@ public class ClayMenu : MonoBehaviour
             }
         }
 
-        string moveLabel = moving ? "Move: ON" : "Move: OFF";
-        if (moveLabel != lastLabel[(int)Btn.Move])
+        string moveLabel = moving ? "Move cube\nON" : "Move cube\nOFF";
+        if (moveLabel != lastLabel[(int)Btn.MoveCube])
         {
-            lastLabel[(int)Btn.Move] = moveLabel;
-            btnText[(int)Btn.Move].text = moveLabel;
+            lastLabel[(int)Btn.MoveCube] = moveLabel;
+            btnText[(int)Btn.MoveCube].text = moveLabel;
+        }
+
+        string shapeLabel = clay.startShape == ClayStartShape.Sphere ? "Shape\nSPHERE" : "Shape\nBOX";
+        if (shapeLabel != lastLabel[(int)Btn.Shape])
+        {
+            lastLabel[(int)Btn.Shape] = shapeLabel;
+            btnText[(int)Btn.Shape].text = shapeLabel;
+        }
+
+        Color hc = (dragging[0] || dragging[1]) ? HandleDrag : (handleHover ? Hover : HandleIdle);
+        if (hc != lastHandleColor)
+        {
+            lastHandleColor = hc;
+            SetColor(handleRend, hc);
         }
     }
 }

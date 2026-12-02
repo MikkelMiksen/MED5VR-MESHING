@@ -16,13 +16,13 @@ public enum ClayStartShape { Box, Sphere }
 ///  - The clay is a grid of signed-distance values (negative = inside clay). It starts as a box or sphere.
 ///  - CARVE tool: every finger segment and the palm remove clay where they overlap it. Press your hand
 ///    against the real object and the clay is cut away to the shape of your hand. A flat palm cuts flat faces.
-///  - Because it is a volume and not a stretched surface, clay can be carved in any direction, so
-///    shapes no longer collapse towards a ball and boxes stay boxy.
+///  - Because it is a volume and not a stretched surface, clay can be removed or added anywhere, in any
+///    direction, so shapes no longer collapse towards a ball and boxes stay boxy.
 ///  - The surface is rebuilt (surface nets) only in the chunks near your hands.
 ///
 /// Gestures (left hand, held about 0.35 s, with the hand away from the clay):
 ///  - Thumb + ring finger:  undo last stroke
-/// Left controller: X = undo.
+/// Left controller: X = undo. (The gesture is off by default, use ClayMenu.)
 /// ClayCubeMover (placement mode, Y / left middle pinch) works unchanged with this script.
 ///
 /// Tint: ClayCubeMover tints this object's own renderer; this script copies that tint to the chunk meshes.
@@ -34,7 +34,7 @@ public class ClayCube : MonoBehaviour
     public ClayStartShape startShape = ClayStartShape.Box;
     [Tooltip("Starting box edge length / sphere diameter in meters (before transform scale).")]
     public float size = 0.2f;
-    [Tooltip("Extra voxel volume around the starting shape for carving (meters).")]
+    [Tooltip("Empty space around the starting shape, so clay can be added outside it (meters).")]
     public float padding = 0.06f;
     [Tooltip("Voxel size in meters. 0.004 = 4 mm. Raise to 0.005-0.006 if it is slow on the headset.")]
     public float voxelSize = 0.004f;
@@ -47,8 +47,8 @@ public class ClayCube : MonoBehaviour
     [Tooltip("When false, hands pass through the clay without touching it (used while placing the cube).")]
     public bool sculptingEnabled = true;
 
-    [Header("Undo")]
-    [Tooltip("Pinch gesture for undo. Off by default: use ClayMenu instead.")]
+    [Header("Gestures")]
+    [Tooltip("Pinch gesture for undo (thumb + ring finger, held). Off by default: use ClayMenu instead.")]
     public bool enableGestures = false;
 
     [Header("One object")]
@@ -58,7 +58,7 @@ public class ClayCube : MonoBehaviour
     public float cleanupInterval = 0.4f;
 
     [Header("Flatten (flat hand)")]
-    [Tooltip("A hand held flat with the fingers stretched out becomes a flat slab. Pressing it into the clay leaves a perfectly flat surface. The cursor dot on that hand turns blue.")]
+    [Tooltip("In Carve mode, a hand held flat with the fingers stretched out becomes a flat slab. Pressing it into the clay leaves a perfectly flat surface. The cursor dot on that hand turns blue.")]
     public bool autoFlatten = true;
     [Tooltip("How straight every finger must be to start flattening (1 = perfectly straight).")]
     [Range(0.5f, 1f)] public float flatStraightEnter = 0.93f;
@@ -71,7 +71,7 @@ public class ClayCube : MonoBehaviour
     public float flatHalfThickness = 0.014f;
     [Tooltip("Extra length (meters) of the slab past the fingertips and behind the wrist.")]
     public float flatPadding = 0.01f;
-    [Tooltip("Small red dots mark the index fingertips while carving.")]
+    [Tooltip("Small dot on each index fingertip: red = carving, blue = flat hand (flattening).")]
     public bool showToolIndicators = true;
 
     [Header("Hand collision (meters)")]
@@ -292,6 +292,7 @@ public class ClayCube : MonoBehaviour
 
         if (enableGestures) UpdateGestures(dt);
         if (OVRInput.GetDown(OVRInput.Button.Three)) Undo();                       // left controller X
+
         if (keepSingleObject && needsCleanup && Time.time >= nextCleanup)
         {
             nextCleanup = Time.time + cleanupInterval;
@@ -791,6 +792,13 @@ public class ClayCube : MonoBehaviour
         RebuildDirty();
     }
 
+    /// <summary>Switch between box and sphere and restart the clay in that shape.</summary>
+    public void ToggleStartShape()
+    {
+        startShape = startShape == ClayStartShape.Box ? ClayStartShape.Sphere : ClayStartShape.Box;
+        ResetClay();
+    }
+
     /// <summary>Move the clay somewhere (e.g. onto a real object) and reset it.</summary>
     public void SpawnAt(Vector3 position, Quaternion rotation)
     {
@@ -886,7 +894,7 @@ public class ClayCube : MonoBehaviour
                 var go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
                 var col = go.GetComponent<Collider>();
                 if (col != null) Destroy(col);
-                go.name = "ClayCarveIndicator";
+                go.name = "ClayToolIndicator";
                 indicators[i] = go;
             }
         }
@@ -903,7 +911,7 @@ public class ClayCube : MonoBehaviour
             indicators[i].transform.position = hs.indexTip;
             indicators[i].transform.localScale = Vector3.one * diameter;
 
-            // Blue indicates a flat hand acting as a flattening slab.
+            // red = carving, blue = this hand is flat and acts as a flattening slab
             Color c = hs.flat ? new Color(0.3f, 0.6f, 1f) : new Color(1f, 0.35f, 0.3f);
             if (c != lastIndicatorColor[i])
             {
@@ -980,7 +988,8 @@ public class ClayCube : MonoBehaviour
     }
 
     /// <summary>
-    /// Remove clay where a capsule is (sdf = max(sdf, -d)).
+    /// Carve: remove clay where a capsule is (sdf = max(sdf, -d)).
+    /// Add: add clay inside a capsule (sdf = min(sdf, d)).
     /// Only voxels near each capsule are touched.
     /// </summary>
     [BurstCompile]
